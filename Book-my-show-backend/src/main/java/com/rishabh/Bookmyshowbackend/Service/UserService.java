@@ -1,55 +1,43 @@
 package com.rishabh.Bookmyshowbackend.Service;
 
+import com.rishabh.Bookmyshowbackend.DTOs.UserProfileDto;
+import com.rishabh.Bookmyshowbackend.Exceptions.DuplicateResourceException;
+import com.rishabh.Bookmyshowbackend.Exceptions.ResourceNotFoundException;
 import com.rishabh.Bookmyshowbackend.Models.User;
 import com.rishabh.Bookmyshowbackend.Repository.UserRepository;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.mail.SimpleMailMessage;
-import org.springframework.mail.javamail.JavaMailSender;
+import com.rishabh.Bookmyshowbackend.Requests.UpdateProfileRequest;
+import com.rishabh.Bookmyshowbackend.Security.SecurityUtils;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
+@RequiredArgsConstructor
 public class UserService {
 
-    @Autowired
-    private UserRepository userRepository;
+    private final UserRepository userRepository;
 
-    @Autowired
-    private JavaMailSender javaMailSender;
-
-    public String addUser(User user) {
-//        userRepository.save(user);
-        user = userRepository.save(user);
-
-        SimpleMailMessage message = new SimpleMailMessage();
-        message.setSubject("Welcome to your Movie Booking Application");
-        message.setFrom("jc095623@gmail.com");
-        message.setTo(user.getEmailId());
-        String body = "Hello " + user.getName() + "!!" + "\n" +
-                "Welcome to your Movie Booking Application !! , Feel free " +
-                "to browse the movies and use COUPON START100 for instant discount";
-        message.setText(body);
-
-        javaMailSender.send(message);
-
-        return "user has been added to the db with the userId "+user.getUserId();
+    public UserProfileDto getCurrentUserProfile() {
+        Integer userId = SecurityUtils.getCurrentUserId();
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        return UserProfileDto.from(user);
     }
 
-    public String updatePassword(String yourPassword, String newPassword,String mobileNo) throws Exception{
-        User user = null;
-        user = userRepository.findUserByMobNo(mobileNo);
-        if(!user.getPassword().equals(yourPassword)) throw new Exception("password does not matched ");
-        user.setPassword(newPassword);
-        userRepository.save(user);
+    @Transactional
+    public UserProfileDto updateCurrentUserProfile(UpdateProfileRequest request) {
+        Integer userId = SecurityUtils.getCurrentUserId();
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
-        SimpleMailMessage message = new SimpleMailMessage();
-        message.setSubject("Welcome to your Movie Booking Application");
-        message.setFrom("jc095623@gmail.com");
-        message.setTo(user.getEmailId());
-        String body = "Hello " + user.getName() + "!!" + "\n" +
-                "Your password has been changed, if it is not done by you then take security actions";
-        message.setText(body);
+        String normalizedMob = request.getMobNo().trim();
+        if (!user.getMobNo().equals(normalizedMob) && userRepository.existsByMobNo(normalizedMob)) {
+            throw new DuplicateResourceException("Mobile number is already in use");
+        }
 
-        javaMailSender.send(message);
-        return "password has been changed successfully";
+        user.setName(request.getName().trim());
+        user.setMobNo(normalizedMob);
+        user = userRepository.save(user);
+        return UserProfileDto.from(user);
     }
 }

@@ -1,29 +1,32 @@
 package com.rishabh.Bookmyshowbackend.Controllers;
 
-import com.rishabh.Bookmyshowbackend.Models.User;
+import com.rishabh.Bookmyshowbackend.DTOs.UserProfileDto;
+import com.rishabh.Bookmyshowbackend.Requests.UpdateProfileRequest;
 import com.rishabh.Bookmyshowbackend.Service.UserService;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.HttpStatus;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
-@RequestMapping("user")
+@RequestMapping("/api/users")
+@RequiredArgsConstructor
+@Tag(name = "Users", description = "Authenticated user profile endpoints")
 public class UserController {
 
-    @Autowired
-    private UserService userService;
+    private final UserService userService;
 
-    @PostMapping("/addUser")
-    public ResponseEntity<String> addUser(@RequestBody User user){
-        String response = userService.addUser(user);
-        return new ResponseEntity<>(response, HttpStatus.OK);
+    @GetMapping("/me")
+    @Operation(summary = "Get current authenticated user's profile")
+    public ResponseEntity<UserProfileDto> getProfile() {
+        return ResponseEntity.ok(userService.getCurrentUserProfile());
     }
 
-    @PutMapping("/updatePass")
-    public ResponseEntity<String> updatePass(@RequestParam String yourPassword,@RequestParam String newPassword,@RequestParam String mobileNo) throws Exception {
-        String response = userService.updatePassword(yourPassword,newPassword,mobileNo);
-        return new ResponseEntity<>(response,HttpStatus.OK);
+    @PutMapping("/me")
+    @Operation(summary = "Update current authenticated user's profile")
+    public ResponseEntity<UserProfileDto> updateProfile(@Valid @RequestBody UpdateProfileRequest request) {
+        return ResponseEntity.ok(userService.updateCurrentUserProfile(request));
     }
-
 }

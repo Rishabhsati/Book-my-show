@@ -1,35 +1,54 @@
 package com.rishabh.Bookmyshowbackend.Models;
 
+import com.rishabh.Bookmyshowbackend.Enums.ShowStatus;
 import jakarta.persistence.*;
-import lombok.AllArgsConstructor;
-import lombok.Builder;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import lombok.*;
+import org.hibernate.annotations.CreationTimestamp;
 
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 
 @Entity
 @Table(name = "shows")
-@Data
+@Getter
+@Setter
 @Builder
 @AllArgsConstructor
 @NoArgsConstructor
-
 public class Show {
+
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Integer showId;
 
-    private LocalTime showTime; // HH:MM:SS
+    @Column(name = "show_date", nullable = false)
+    private LocalDate showDate;
 
-    private LocalDate showDate; // YYYY:MM:DD
+    @Column(name = "show_time", nullable = false)
+    private LocalTime showTime;
 
-    @ManyToOne
-    @JoinColumn
+    @Column(name = "start_at", nullable = false)
+    private LocalDateTime startAt;
+
+    @Column(name = "end_at", nullable = false)
+    private LocalDateTime endAt;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    @Builder.Default
+    private ShowStatus status = ShowStatus.SCHEDULED;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "movie_id", nullable = false)
     private Movie movie;
 
-    @ManyToOne
-    @JoinColumn
-    private Theater theater;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "screen_id", nullable = false)
+    private Screen screen;
+
+    @CreationTimestamp
+    @Column(name = "created_at", updatable = false)
+    private Instant createdAt;
 }

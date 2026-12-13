@@ -1,119 +1,327 @@
 package com.rishabh.Bookmyshowbackend.Service;
 
+import com.rishabh.Bookmyshowbackend.DTOs.TicketDto;
+import com.rishabh.Bookmyshowbackend.Enums.*;
+import com.rishabh.Bookmyshowbackend.Exceptions.BusinessRuleException;
+import com.rishabh.Bookmyshowbackend.Exceptions.ResourceNotFoundException;
 import com.rishabh.Bookmyshowbackend.Exceptions.SeatUnavailableException;
+import com.rishabh.Bookmyshowbackend.Exceptions.UnauthorizedActionException;
 import com.rishabh.Bookmyshowbackend.Models.*;
 import com.rishabh.Bookmyshowbackend.Repository.*;
-import com.rishabh.Bookmyshowbackend.Requests.BookTicketRequest;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.rishabh.Bookmyshowbackend.Requests.ConfirmBookingRequest;
+import com.rishabh.Bookmyshowbackend.Requests.LockSeatsRequest;
+import com.rishabh.Bookmyshowbackend.Security.SecurityUtils;
+import com.rishabh.Bookmyshowbackend.Security.UserPrincipal;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import java.util.List;
-import java.util.UUID;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
 
 @Service
+@RequiredArgsConstructor
 public class TicketService {
 
-    @Autowired
-    private TicketRepository ticketRepository;
-    @Autowired
-    private MovieRepository movieRepository;
-    @Autowired
-    private TheaterRepository theaterRepository;
-    @Autowired
-    private ShowRepository showRepository;
-    @Autowired
-    private ShowSeatRepository showSeatRepository;
-    @Autowired
-    private UserRepository userRepository;
+    private final TicketRepository ticketRepository;
+    private final PaymentRepository paymentRepository;
+    private final ShowRepository showRepository;
+    private final ShowSeatRepository showSeatRepository;
+    private final UserRepository userRepository;
+    private final CouponService couponService;
+    private final NotificationService notificationService;
 
-    public Ticket bookTicket(BookTicketRequest bookTicketRequest) throws Exception{
-//      1.  calculate the total cost of the tickets
+    @Value("${app.booking.seat-lock-minutes:5}")
+    private int seatLockMinutes;
 
-        Movie movie = movieRepository.findMovieByMovieName(bookTicketRequest.getMovieName());
-        Theater theater = theaterRepository.findById(bookTicketRequest.getTheaterId()).get();
+    @Value("${app.booking.cancellation-cutoff-hours:2}")
+    private int cancellationCutoffHours;
 
-//      1.1 find the show entity with this date and time
-        Show show = showRepository.findShowByShowDateAndShowTimeAndMovieAndTheater(bookTicketRequest.getShowDate(),
-                bookTicketRequest.getShowTime(),movie,theater);
+    @Value("${app.booking.convenience-fee-percent:5.0}")
+    private BigDecimal convenienceFeePercent;
 
-        List<ShowSeat> showSeatList = showSeatRepository.findAllByShow(show);
+    @Transactional
+    public TicketDto lockSeats(LockSeatsRequest request) {
+        Integer userId = SecurityUtils.getCurrentUserId();
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
-        int totalAmount = 0;
-        Boolean isAllSeatsAreAvailable = Boolean.TRUE;
+        Show show = showRepository.findById(request.getShowId())
+                .orElseThrow(() -> new ResourceNotFoundException("Show not found with id: " + request.getShowId()));
 
-        for(String seatNo : bookTicketRequest.getRequestedSeats()){
-            for(ShowSeat showSeat : showSeatList){
-                if(showSeat.getSeatNo().equals(seatNo)){
-                    if(showSeat.isAvailable() == Boolean.FALSE) {
-                        isAllSeatsAreAvailable = Boolean.FALSE;
-                        break;
-                    }
-                    totalAmount+=showSeat.getPrice();
-                }
-            }
+        if (show.getStatus() != ShowStatus.SCHEDULED) {
+            throw new BusinessRuleException("This show has been cancelled");
         }
-        if(isAllSeatsAreAvailable==Boolean.FALSE) throw new SeatUnavailableException("The seats are Unavailable");
-
-        // 2. make the seats booked : (only if when they are available)
-        for(String seatNo : bookTicketRequest.getRequestedSeats()){
-            for(ShowSeat showSeat : showSeatList){
-                if(showSeat.getSeatNo().equals(seatNo)){
-                    showSeat.setAvailable(Boolean.FALSE);
-                }
-            }
+        if (!show.getStartAt().isAfter(LocalDateTime.now())) {
+            throw new BusinessRuleException("Cannot book seats for a show that has already started");
         }
 
-//        save the ticket entity
-        User user = userRepository.findUserByMobNo(bookTicketRequest.getMobNo());
-        Ticket ticket = Ticket.builder().user(user).showDate(bookTicketRequest.getShowDate())
-                .movieName(bookTicketRequest.getMovieName())
-                .showTime(bookTicketRequest.getShowTime())
+        List<String> requestedSeats = request.getSeatNos().stream()
+                .map(s -> s.trim().toUpperCase())
+                .distinct()
+                .toList();
+
+        // Release any previous pending hold by the same user on this show before locking new selection
+        expirePreviousUserHolds(userId, show.getShowId());
+
+        // Acquire PESSIMISTIC_WRITE lock on requested seats to prevent concurrent double-booking
+        List<ShowSeat> lockedCandidates = showSeatRepository
+                .findAllByShowIdAndSeatNosForUpdate(show.getShowId(), requestedSeats);
+
+        if (lockedCandidates.size() != requestedSeats.size()) {
+            Set<String> found = new HashSet<>();
+            lockedCandidates.forEach(s -> found.add(s.getSeatNo()));
+            List<String> missing = requestedSeats.stream().filter(s -> !found.contains(s)).toList();
+            throw new SeatUnavailableException("Invalid seat number(s) for this show: " + missing);
+        }
+
+        Instant now = Instant.now();
+        List<String> unavailable = new ArrayList<>();
+        for (ShowSeat seat : lockedCandidates) {
+            boolean heldBySameUser = seat.getStatus() == SeatStatus.LOCKED
+                    && userId.equals(seat.getLockedByUserId())
+                    && seat.getLockedUntil() != null
+                    && seat.getLockedUntil().isAfter(now);
+
+            if (!seat.isEffectivelyAvailable(now) && !heldBySameUser) {
+                unavailable.add(seat.getSeatNo());
+            }
+        }
+        if (!unavailable.isEmpty()) {
+            throw new SeatUnavailableException("Seat(s) no longer available: " + unavailable);
+        }
+
+        Instant lockUntil = now.plus(seatLockMinutes, ChronoUnit.MINUTES);
+        BigDecimal baseAmount = BigDecimal.ZERO;
+        for (ShowSeat seat : lockedCandidates) {
+            seat.setStatus(SeatStatus.LOCKED);
+            seat.setLockedByUserId(userId);
+            seat.setLockedUntil(lockUntil);
+            baseAmount = baseAmount.add(seat.getPrice());
+        }
+        showSeatRepository.saveAll(lockedCandidates);
+
+        BigDecimal convenienceFee = calculateConvenienceFee(baseAmount);
+        BigDecimal totalAmount = baseAmount.add(convenienceFee);
+
+        Screen screen = show.getScreen();
+        Theater theater = screen.getTheater();
+
+        Ticket ticket = Ticket.builder()
+                .status(TicketStatus.PENDING)
+                .movieName(show.getMovie().getMovieName())
+                .showDate(show.getShowDate())
+                .showTime(show.getShowTime())
                 .theaterName(theater.getTheaterName())
                 .theaterAddress(theater.getAddress())
-                .totalAmountPaid(totalAmount).build();
+                .screenName(screen.getName())
+                .city(theater.getCity())
+                .baseAmount(baseAmount)
+                .discountAmount(BigDecimal.ZERO)
+                .convenienceFee(convenienceFee)
+                .totalAmountPaid(totalAmount)
+                .seatList(new ArrayList<>(requestedSeats))
+                .lockExpiresAt(lockUntil)
+                .user(user)
+                .show(show)
+                .build();
 
         ticket = ticketRepository.save(ticket);
-
-//        Generate and return the ticket response
-        return ticket;
+        return TicketDto.from(ticket, null);
     }
 
-    public Ticket cancelTicket(UUID ticketId) throws Exception{
-        String ticketId1 = ticketId.toString();
-        List<Ticket> ticketList = ticketRepository.findAll();
+    @Transactional
+    public TicketDto confirmBooking(String ticketId, ConfirmBookingRequest request) {
+        Integer userId = SecurityUtils.getCurrentUserId();
+        Ticket ticket = ticketRepository.findById(ticketId)
+                .orElseThrow(() -> new ResourceNotFoundException("Booking not found with id: " + ticketId));
 
-        Ticket currTicket = null;
+        if (!ticket.getUser().getUserId().equals(userId)) {
+            throw new UnauthorizedActionException("You do not have permission to confirm this booking");
+        }
+        if (ticket.getStatus() != TicketStatus.PENDING) {
+            throw new BusinessRuleException("Booking is already " + ticket.getStatus());
+        }
 
-        for(Ticket ticket : ticketList){
-            String id = ticket.getTicketId().toString();
-            if(ticketId1.equals(id)){
-                currTicket = ticket;
-                break;
+        Instant now = Instant.now();
+        if (ticket.getLockExpiresAt() == null || !ticket.getLockExpiresAt().isAfter(now)) {
+            ticket.setStatus(TicketStatus.EXPIRED);
+            ticketRepository.save(ticket);
+            throw new BusinessRuleException("Your seat hold has expired. Please select seats again.");
+        }
+
+        List<ShowSeat> seats = showSeatRepository.findAllByShowIdAndSeatNosForUpdate(
+                ticket.getShow().getShowId(),
+                ticket.getSeatList()
+        );
+
+        for (ShowSeat seat : seats) {
+            if (seat.getStatus() != SeatStatus.LOCKED || !userId.equals(seat.getLockedByUserId())) {
+                throw new SeatUnavailableException("Seat hold lost for seat " + seat.getSeatNo() + ". Please try again.");
             }
         }
 
-        if(currTicket == null){
-            throw new Exception("Ticket not found");
+        BigDecimal discount = couponService.calculateDiscount(request.getCouponCode(), ticket.getBaseAmount());
+        BigDecimal discountedBase = ticket.getBaseAmount().subtract(discount).max(BigDecimal.ZERO);
+        BigDecimal totalAmount = discountedBase.add(ticket.getConvenienceFee());
+
+        if (request.isSimulateFailure()) {
+            throw new BusinessRuleException("Simulated payment failure. Your seats remain held until lock expiry so you can retry.");
         }
 
+        for (ShowSeat seat : seats) {
+            seat.setStatus(SeatStatus.BOOKED);
+            seat.setLockedByUserId(null);
+            seat.setLockedUntil(null);
+        }
+        showSeatRepository.saveAll(seats);
 
-        Theater theater = theaterRepository.findTheaterByTheaterName(currTicket.getTheaterName());
-        Movie movie = movieRepository.findMovieByMovieName(currTicket.getMovieName());
+        ticket.setDiscountAmount(discount);
+        ticket.setCouponCode(request.getCouponCode() != null && !request.getCouponCode().isBlank()
+                ? request.getCouponCode().trim().toUpperCase()
+                : null);
+        ticket.setTotalAmountPaid(totalAmount);
+        ticket.setStatus(TicketStatus.CONFIRMED);
+        ticket.setBookedAt(now);
+        ticket = ticketRepository.save(ticket);
 
-        Show show = showRepository.findShowByShowDateAndShowTimeAndMovieAndTheater(currTicket.getShowDate(),currTicket.getShowTime(),movie,theater);
+        Payment payment = Payment.builder()
+                .ticket(ticket)
+                .amount(totalAmount)
+                .paymentMethod(request.getPaymentMethod())
+                .status(PaymentStatus.SUCCESS)
+                .transactionRef("TXN-" + UUID.randomUUID().toString().substring(0, 12).toUpperCase())
+                .paidAt(now)
+                .build();
+        payment = paymentRepository.save(payment);
 
-        List<ShowSeat> showSeatList = showSeatRepository.findAllByShow(show);
+        notificationService.sendEmail(
+                ticket.getUser().getEmailId(),
+                "Ticket Confirmed: " + ticket.getMovieName(),
+                String.format(
+                        "Hello %s,\n\nYour booking is confirmed!\nTicket ID: %s\nMovie: %s\nTheater: %s (%s) - %s\nDate & Time: %s %s\nSeats: %s\nTotal Paid: ₹%s\n\nEnjoy the show!",
+                        ticket.getUser().getName(),
+                        ticket.getTicketId(),
+                        ticket.getMovieName(),
+                        ticket.getTheaterName(),
+                        ticket.getCity(),
+                        ticket.getScreenName(),
+                        ticket.getShowDate(),
+                        ticket.getShowTime(),
+                        String.join(", ", ticket.getSeatList()),
+                        ticket.getTotalAmountPaid()
+                )
+        );
 
-        for(ShowSeat seat : showSeatList){
-            for(String seat1 : currTicket.getSeatList()){
-                if(seat.getSeatNo().equals(seat1)) {
-                    seat.setAvailable(true);
-                    showSeatRepository.save(seat);
-//                    break; // Assuming only one ticket per seat
+        return TicketDto.from(ticket, payment);
+    }
+
+    @Transactional(readOnly = true)
+    public List<TicketDto> getMyBookings() {
+        Integer userId = SecurityUtils.getCurrentUserId();
+        return ticketRepository.findByUserUserIdAndStatusNotOrderByCreatedAtDesc(userId, TicketStatus.EXPIRED)
+                .stream()
+                .map(t -> TicketDto.from(t, paymentRepository.findByTicketTicketId(t.getTicketId()).orElse(null)))
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public TicketDto getBooking(String ticketId) {
+        UserPrincipal currentUser = SecurityUtils.getCurrentUser();
+        Ticket ticket = ticketRepository.findById(ticketId)
+                .orElseThrow(() -> new ResourceNotFoundException("Ticket not found with id: " + ticketId));
+
+        if (currentUser.getRole() != Role.ADMIN && !ticket.getUser().getUserId().equals(currentUser.getUserId())) {
+            throw new UnauthorizedActionException("You do not have permission to view this ticket");
+        }
+        Payment payment = paymentRepository.findByTicketTicketId(ticketId).orElse(null);
+        return TicketDto.from(ticket, payment);
+    }
+
+    @Transactional
+    public TicketDto cancelTicket(String ticketId) {
+        Integer userId = SecurityUtils.getCurrentUserId();
+        Ticket ticket = ticketRepository.findById(ticketId)
+                .orElseThrow(() -> new ResourceNotFoundException("Ticket not found with id: " + ticketId));
+
+        if (!ticket.getUser().getUserId().equals(userId)) {
+            throw new UnauthorizedActionException("You do not have permission to cancel this ticket");
+        }
+        if (ticket.getStatus() != TicketStatus.CONFIRMED) {
+            throw new BusinessRuleException("Only confirmed tickets can be cancelled (current status: " + ticket.getStatus() + ")");
+        }
+
+        LocalDateTime cutoff = ticket.getShow().getStartAt().minusHours(cancellationCutoffHours);
+        if (!LocalDateTime.now().isBefore(cutoff)) {
+            throw new BusinessRuleException("Tickets can only be cancelled at least " + cancellationCutoffHours + " hours before showtime");
+        }
+
+        List<ShowSeat> seats = showSeatRepository.findAllByShowIdAndSeatNosForUpdate(
+                ticket.getShow().getShowId(),
+                ticket.getSeatList()
+        );
+        for (ShowSeat seat : seats) {
+            seat.setStatus(SeatStatus.AVAILABLE);
+            seat.setLockedByUserId(null);
+            seat.setLockedUntil(null);
+        }
+        showSeatRepository.saveAll(seats);
+
+        ticket.setStatus(TicketStatus.CANCELLED);
+        ticket.setCancelledAt(Instant.now());
+        ticket = ticketRepository.save(ticket);
+
+        Payment payment = paymentRepository.findByTicketTicketId(ticketId).orElse(null);
+        if (payment != null) {
+            payment.setStatus(PaymentStatus.REFUNDED);
+            payment = paymentRepository.save(payment);
+        }
+
+        notificationService.sendEmail(
+                ticket.getUser().getEmailId(),
+                "Ticket Cancelled & Refund Initiated: " + ticket.getMovieName(),
+                String.format(
+                        "Hello %s,\n\nYour ticket (%s) for %s on %s %s has been cancelled. A refund of ₹%s has been initiated.",
+                        ticket.getUser().getName(),
+                        ticket.getTicketId(),
+                        ticket.getMovieName(),
+                        ticket.getShowDate(),
+                        ticket.getShowTime(),
+                        ticket.getTotalAmountPaid()
+                )
+        );
+
+        return TicketDto.from(ticket, payment);
+    }
+
+    private void expirePreviousUserHolds(Integer userId, Integer showId) {
+        List<Ticket> pending = ticketRepository.findByUserUserIdAndShowShowIdAndStatus(userId, showId, TicketStatus.PENDING);
+        if (pending.isEmpty()) {
+            return;
+        }
+        for (Ticket oldTicket : pending) {
+            List<ShowSeat> oldSeats = showSeatRepository.findAllByShowIdAndSeatNosForUpdate(showId, oldTicket.getSeatList());
+            for (ShowSeat seat : oldSeats) {
+                if (seat.getStatus() == SeatStatus.LOCKED && userId.equals(seat.getLockedByUserId())) {
+                    seat.setStatus(SeatStatus.AVAILABLE);
+                    seat.setLockedByUserId(null);
+                    seat.setLockedUntil(null);
                 }
             }
+            showSeatRepository.saveAll(oldSeats);
+            oldTicket.setStatus(TicketStatus.EXPIRED);
         }
-        ticketRepository.delete(currTicket);
-        return currTicket;
+        ticketRepository.saveAll(pending);
+    }
+
+    private BigDecimal calculateConvenienceFee(BigDecimal baseAmount) {
+        return baseAmount
+                .multiply(convenienceFeePercent)
+                .divide(new BigDecimal("100"), 2, RoundingMode.HALF_UP);
     }
 }

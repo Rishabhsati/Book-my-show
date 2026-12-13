@@ -1,0 +1,17 @@
+-- Upgrade movie table for BookMyShow catalog (duration_minutes, metadata, status, certificate, fixed language enum)
+
+ALTER TABLE movie
+    MODIFY COLUMN movie_name VARCHAR(255) NOT NULL,
+    MODIFY COLUMN release_date DATE NOT NULL,
+    MODIFY COLUMN genre ENUM('HORROR','ROMANTIC','COMEDY','BIOGRAPHY','DRAMA','ACTION','THRILLER','SCIFI','FICTIONAL') NOT NULL,
+    MODIFY COLUMN language ENUM('HINDI','ENGLISH','TAMIL','TELUGU','MALAYALAM','KANNADA','MARATHI','PUNJABI','BENGALI','BHOJPURI','ODIA') NOT NULL,
+    DROP COLUMN duration,
+    ADD COLUMN duration_minutes INT NOT NULL DEFAULT 120,
+    ADD COLUMN description VARCHAR(1000),
+    ADD COLUMN certificate ENUM('U','UA','A') NOT NULL DEFAULT 'UA',
+    ADD COLUMN status ENUM('NOW_SHOWING','UPCOMING','ARCHIVED') NOT NULL DEFAULT 'NOW_SHOWING',
+    ADD COLUMN poster_url VARCHAR(500),
+    ADD COLUMN created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+    ADD COLUMN updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
+
+CREATE INDEX idx_movie_filter ON movie (status, language, genre);

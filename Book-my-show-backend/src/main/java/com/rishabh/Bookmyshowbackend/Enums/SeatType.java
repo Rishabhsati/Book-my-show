@@ -2,5 +2,6 @@ package com.rishabh.Bookmyshowbackend.Enums;
 
 public enum SeatType {
     CLASSIC,
-    PREMIUM;
+    PREMIUM,
+    RECLINER
 }

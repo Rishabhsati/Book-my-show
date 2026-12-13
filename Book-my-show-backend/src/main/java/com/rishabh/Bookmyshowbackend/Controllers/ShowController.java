@@ -2,52 +2,46 @@ package com.rishabh.Bookmyshowbackend.Controllers;
 
 import com.rishabh.Bookmyshowbackend.DTOs.ShowByMovieDto;
 import com.rishabh.Bookmyshowbackend.DTOs.ShowByTheaterDto;
-import com.rishabh.Bookmyshowbackend.Requests.AddShowRequest;
-import com.rishabh.Bookmyshowbackend.Requests.AddShowSeatRequest;
+import com.rishabh.Bookmyshowbackend.DTOs.ShowSeatMapDto;
 import com.rishabh.Bookmyshowbackend.Service.ShowService;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.HttpStatus;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import lombok.RequiredArgsConstructor;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDate;
 import java.util.List;
 
 @RestController
-@RequestMapping("shows")
+@RequestMapping("/api/shows")
+@RequiredArgsConstructor
+@Tag(name = "Shows & Seat Map (Public)", description = "Browse showtimes by movie/theater and view live seat availability")
 public class ShowController {
 
-    @Autowired
-    private ShowService showService;
+    private final ShowService showService;
 
-    @PostMapping("/addShow")
-    public ResponseEntity<String> addShow(@RequestBody AddShowRequest showRequest){
-        String response = showService.addShow(showRequest);
-        return new ResponseEntity<>(response, HttpStatus.OK);
+    @GetMapping("/by-movie")
+    @Operation(summary = "Get upcoming showtimes for a movie grouped by theater, optionally filtered by city and date")
+    public ResponseEntity<List<ShowByMovieDto>> getShowsByMovie(
+            @RequestParam Integer movieId,
+            @RequestParam(required = false) String city,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+        return ResponseEntity.ok(showService.getShowsByMovie(movieId, city, date));
     }
 
-    @PostMapping("/addShowSeats")
-    public ResponseEntity<String> addShowSeats(@RequestBody AddShowSeatRequest showSeatRequest){
-        String response = showService.addShowSeats(showSeatRequest);
-        return new ResponseEntity<>(response,HttpStatus.OK);
+    @GetMapping("/by-theater")
+    @Operation(summary = "Get upcoming showtimes at a theater, optionally filtered by date")
+    public ResponseEntity<List<ShowByTheaterDto>> getShowsByTheater(
+            @RequestParam Integer theaterId,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+        return ResponseEntity.ok(showService.getShowsByTheater(theaterId, date));
     }
 
-    @GetMapping("/getShowByMovie")
-    public ResponseEntity<List<ShowByMovieDto>> getShowByMovie(@RequestParam String movieName){
-        try{
-            List<ShowByMovieDto> list = showService.getShowByMovie(movieName);
-            return new ResponseEntity(list,HttpStatus.OK);
-        }catch (Exception e){
-            return new ResponseEntity(e.getMessage(), HttpStatus.BAD_REQUEST);
-        }
-    }
-
-    @GetMapping("/getShowByTheater")
-    public ResponseEntity<List<ShowByTheaterDto>> getShowByTheater(@RequestParam String theaterName){
-        try{
-            List<ShowByTheaterDto> list = showService.getShowByTheater(theaterName);
-            return new ResponseEntity(list,HttpStatus.OK);
-        }catch (Exception e){
-            return new ResponseEntity(e.getMessage(), HttpStatus.BAD_REQUEST);
-        }
+    @GetMapping("/{showId}/seats")
+    @Operation(summary = "Get the full seat map and real-time availability for a show")
+    public ResponseEntity<ShowSeatMapDto> getShowSeatMap(@PathVariable Integer showId) {
+        return ResponseEntity.ok(showService.getShowSeatMap(showId));
     }
 }

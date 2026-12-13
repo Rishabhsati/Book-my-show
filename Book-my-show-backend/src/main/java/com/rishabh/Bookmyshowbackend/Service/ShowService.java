@@ -2,124 +2,291 @@ package com.rishabh.Bookmyshowbackend.Service;
 
 import com.rishabh.Bookmyshowbackend.DTOs.ShowByMovieDto;
 import com.rishabh.Bookmyshowbackend.DTOs.ShowByTheaterDto;
+import com.rishabh.Bookmyshowbackend.DTOs.ShowSeatDto;
+import com.rishabh.Bookmyshowbackend.DTOs.ShowSeatMapDto;
+import com.rishabh.Bookmyshowbackend.Enums.MovieStatus;
+import com.rishabh.Bookmyshowbackend.Enums.SeatStatus;
 import com.rishabh.Bookmyshowbackend.Enums.SeatType;
+import com.rishabh.Bookmyshowbackend.Enums.ShowStatus;
+import com.rishabh.Bookmyshowbackend.Exceptions.BusinessRuleException;
+import com.rishabh.Bookmyshowbackend.Exceptions.DuplicateResourceException;
+import com.rishabh.Bookmyshowbackend.Exceptions.ResourceNotFoundException;
+import com.rishabh.Bookmyshowbackend.Exceptions.UnauthorizedActionException;
 import com.rishabh.Bookmyshowbackend.Models.*;
 import com.rishabh.Bookmyshowbackend.Repository.*;
 import com.rishabh.Bookmyshowbackend.Requests.AddShowRequest;
-import com.rishabh.Bookmyshowbackend.Requests.AddShowSeatRequest;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.rishabh.Bookmyshowbackend.Security.SecurityUtils;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalTime;
-import java.util.ArrayList;
-import java.util.List;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.stream.Collectors;
 
 @Service
+@RequiredArgsConstructor
 public class ShowService {
 
-    @Autowired
-    private MovieRepository movieRepository;
-    @Autowired
-    private TheaterRepository theaterRepository;
-    @Autowired
-    private ShowRepository showRepository;
-    @Autowired
-    private TheaterSeatRepository theaterSeatRepository;
-    @Autowired
-    private ShowSeatRepository showSeatRepository;
+    private static final int CLEANUP_BUFFER_MINUTES = 15;
 
+    private final MovieRepository movieRepository;
+    private final ScreenRepository screenRepository;
+    private final TheaterSeatRepository theaterSeatRepository;
+    private final ShowRepository showRepository;
+    private final ShowSeatRepository showSeatRepository;
 
-    public String addShow(AddShowRequest showRequest) {
-        Movie movie = movieRepository.findMovieByMovieName(showRequest.getMovieName());
+    @Transactional
+    public ShowByTheaterDto scheduleShow(AddShowRequest request) {
+        Movie movie = movieRepository.findById(request.getMovieId())
+                .orElseThrow(() -> new ResourceNotFoundException("Movie not found with id: " + request.getMovieId()));
 
-        Theater theater = theaterRepository.findById(showRequest.getTheaterId()).get();
+        if (movie.getStatus() == MovieStatus.ARCHIVED) {
+            throw new BusinessRuleException("Cannot schedule a show for an archived movie");
+        }
 
-        Show show = Show.builder().showDate(showRequest.getShowDate())
-                .showTime(showRequest.getShowTime())
-                .theater(theater).movie(movie).build();
+        Screen screen = screenRepository.findById(request.getScreenId())
+                .orElseThrow(() -> new ResourceNotFoundException("Screen not found with id: " + request.getScreenId()));
+
+        verifyScreenOwnership(screen);
+
+        List<TheaterSeat> theaterSeats = theaterSeatRepository
+                .findByScreenScreenIdOrderByRowLabelAscSeatNumberAsc(screen.getScreenId());
+        if (theaterSeats.isEmpty()) {
+            throw new BusinessRuleException("Please configure the seat layout for this screen before scheduling a show");
+        }
+
+        LocalDateTime startAt = LocalDateTime.of(request.getShowDate(), request.getShowTime());
+        if (!startAt.isAfter(LocalDateTime.now())) {
+            throw new BusinessRuleException("Show date and time must be in the future");
+        }
+
+        LocalDateTime endAt = startAt.plusMinutes(movie.getDurationMinutes() + CLEANUP_BUFFER_MINUTES);
+
+        if (showRepository.existsOverlappingShow(screen.getScreenId(), startAt, endAt)) {
+            throw new DuplicateResourceException("Another show overlaps with this time slot on " + screen.getName());
+        }
+
+        Map<SeatType, BigDecimal> priceMap = validateAndBuildPriceMap(theaterSeats, request);
+
+        Show show = Show.builder()
+                .showDate(request.getShowDate())
+                .showTime(request.getShowTime())
+                .startAt(startAt)
+                .endAt(endAt)
+                .status(ShowStatus.SCHEDULED)
+                .movie(movie)
+                .screen(screen)
+                .build();
 
         show = showRepository.save(show);
-        return "show has been added successfully with the showId "+show.getShowId();
+
+        Show finalShow = show;
+        List<ShowSeat> showSeats = theaterSeats.stream()
+                .map(ts -> ShowSeat.builder()
+                        .seatNo(ts.getSeatNo())
+                        .rowLabel(ts.getRowLabel())
+                        .seatNumber(ts.getSeatNumber())
+                        .seatType(ts.getSeatType())
+                        .price(priceMap.get(ts.getSeatType()))
+                        .status(SeatStatus.AVAILABLE)
+                        .show(finalShow)
+                        .build())
+                .toList();
+
+        showSeatRepository.saveAll(showSeats);
+
+        return toShowByTheaterDto(show, showSeats, Instant.now());
     }
 
-    public String addShowSeats(AddShowSeatRequest showSeatRequest) {
-//        find  show by showId
-        Integer showId = showSeatRequest.getShowId();
-//        get the show
-        Show show = showRepository.findById(showId).get();
-//        get the theater
+    @Transactional
+    public void cancelShow(Integer showId) {
+        Show show = showRepository.findById(showId)
+                .orElseThrow(() -> new ResourceNotFoundException("Show not found with id: " + showId));
 
-        Theater theater = show.getTheater();
-        List<TheaterSeat> theaterSeatList = theater.getTheaterSeatList();
+        verifyScreenOwnership(show.getScreen());
 
-
-//        now creating seat list for showing to frontend
-        List<ShowSeat> showSeatList = new ArrayList<>();
-
-//        now task is to create seat list
-        for(TheaterSeat theaterSeat : theaterSeatList){
-            ShowSeat showSeat = ShowSeat.builder()
-                    .seatNo(theaterSeat.getSeatNo())
-                    .seatType(theaterSeat.getSeatType())
-                    .isAvailable(Boolean.TRUE)
-                    .show(show).build();
-
-            if(theaterSeat.getSeatType().equals(SeatType.CLASSIC)){
-                showSeat.setPrice(showSeatRequest.getPriceOfClassicSeats());
-            }else{
-                showSeat.setPrice(showSeatRequest.getPriceOfPremiumSeats());
-            }
-            showSeatList.add(showSeat);
+        long bookedCount = showSeatRepository.countByShowShowIdAndStatus(showId, SeatStatus.BOOKED);
+        if (bookedCount > 0) {
+            throw new BusinessRuleException("Cannot cancel a show that already has booked tickets");
         }
-        showSeatRepository.saveAll(showSeatList);
-        return "Show seats have been generated for the given showId " + showId;
+
+        show.setStatus(ShowStatus.CANCELLED);
+        showRepository.save(show);
     }
 
-    public List<ShowByMovieDto> getShowByMovie(String movieName) throws Exception{
-        List<Show> list = showRepository.findAll();
-        List<ShowByMovieDto> ansList = new ArrayList<>();
-        boolean flag = false;
-        for (Show show:list) {
-            Movie movie = show.getMovie();
-            if((movie!=null) && movie.getMovieName().equals(movieName)){
-                flag = true;
-                Theater theater = show.getTheater();
-                ShowByMovieDto showByMovieDto = new ShowByMovieDto();
-                showByMovieDto.setShowDate(show.getShowDate());
-                showByMovieDto.setShowTime(show.getShowTime());
-                showByMovieDto.setTheaterName(theater.getTheaterName());
-                showByMovieDto.setTheaterAdd(theater.getAddress());
-                ansList.add(showByMovieDto);
-            }
-        }
-        if(!flag){
-            throw new Exception("Shows are not available "+ movieName);
-        }
-        return ansList;
+    @Transactional(readOnly = true)
+    public List<ShowByTheaterDto> getAgentShows() {
+        Integer agentId = SecurityUtils.getCurrentUserId();
+        Instant now = Instant.now();
+        return showRepository.findByTheaterOwner(agentId).stream()
+                .map(show -> {
+                    List<ShowSeat> seats = showSeatRepository.findByShowShowIdOrderByRowLabelAscSeatNumberAsc(show.getShowId());
+                    return toShowByTheaterDto(show, seats, now);
+                })
+                .toList();
     }
 
-    public List<ShowByTheaterDto> getShowByTheater(String theaterName) throws Exception{
-        List<ShowByTheaterDto> ansList = new ArrayList<>();
-        List<Show> list = showRepository.findAll();
-        boolean flag = false;
-        for (Show show:list) {
-            Theater theater = show.getTheater();
-            if((show.getMovie()!=null)&& (theater!=null) && theater.getTheaterName().equals(theaterName)){
-                flag = true;
-                Movie movie = show.getMovie();
-                ShowByTheaterDto showByTheaterDto = new ShowByTheaterDto();
+    @Transactional(readOnly = true)
+    public List<ShowByMovieDto> getShowsByMovie(Integer movieId, String city, LocalDate showDate) {
+        if (!movieRepository.existsById(movieId)) {
+            throw new ResourceNotFoundException("Movie not found with id: " + movieId);
+        }
 
-                showByTheaterDto.setMovieName(movie.getMovieName());
-                showByTheaterDto.setTheaterAdd(theater.getAddress());
-                showByTheaterDto.setShowDate(show.getShowDate());
-                showByTheaterDto.setShowTime(show.getShowTime());
-                ansList.add(showByTheaterDto);
+        String normalizedCity = (city != null && !city.isBlank()) ? city.trim() : null;
+        List<Show> shows = showRepository.findScheduledShowsByMovie(movieId, normalizedCity, showDate, LocalDateTime.now());
+        Instant now = Instant.now();
+
+        Map<Integer, List<Show>> byTheater = shows.stream()
+                .collect(Collectors.groupingBy(
+                        s -> s.getScreen().getTheater().getTheaterId(),
+                        LinkedHashMap::new,
+                        Collectors.toList()
+                ));
+
+        List<ShowByMovieDto> result = new ArrayList<>();
+        for (List<Show> theaterShows : byTheater.values()) {
+            Theater theater = theaterShows.get(0).getScreen().getTheater();
+            List<ShowByMovieDto.ShowSlotDto> slots = theaterShows.stream().map(show -> {
+                List<ShowSeat> seats = showSeatRepository.findByShowShowIdOrderByRowLabelAscSeatNumberAsc(show.getShowId());
+                long available = seats.stream().filter(s -> s.isEffectivelyAvailable(now)).count();
+                BigDecimal minPrice = seats.stream().map(ShowSeat::getPrice).min(Comparator.naturalOrder()).orElse(BigDecimal.ZERO);
+
+                return ShowByMovieDto.ShowSlotDto.builder()
+                        .showId(show.getShowId())
+                        .screenId(show.getScreen().getScreenId())
+                        .screenName(show.getScreen().getName())
+                        .showDate(show.getShowDate())
+                        .showTime(show.getShowTime())
+                        .endTime(show.getEndAt().toLocalTime())
+                        .status(show.getStatus())
+                        .availableSeats(available)
+                        .totalSeats(seats.size())
+                        .minPrice(minPrice)
+                        .build();
+            }).toList();
+
+            result.add(ShowByMovieDto.builder()
+                    .theaterId(theater.getTheaterId())
+                    .theaterName(theater.getTheaterName())
+                    .theaterAddress(theater.getAddress())
+                    .city(theater.getCity())
+                    .shows(slots)
+                    .build());
+        }
+        return result;
+    }
+
+    @Transactional(readOnly = true)
+    public List<ShowByTheaterDto> getShowsByTheater(Integer theaterId, LocalDate showDate) {
+        List<Show> shows = showRepository.findScheduledShowsByTheater(theaterId, showDate, LocalDateTime.now());
+        Instant now = Instant.now();
+        return shows.stream()
+                .map(show -> {
+                    List<ShowSeat> seats = showSeatRepository.findByShowShowIdOrderByRowLabelAscSeatNumberAsc(show.getShowId());
+                    return toShowByTheaterDto(show, seats, now);
+                })
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public ShowSeatMapDto getShowSeatMap(Integer showId) {
+        Show show = showRepository.findById(showId)
+                .orElseThrow(() -> new ResourceNotFoundException("Show not found with id: " + showId));
+
+        Instant now = Instant.now();
+        List<ShowSeat> seats = showSeatRepository.findByShowShowIdOrderByRowLabelAscSeatNumberAsc(showId);
+
+        Map<String, List<ShowSeatDto>> rows = seats.stream()
+                .map(s -> ShowSeatDto.from(s, now))
+                .collect(Collectors.groupingBy(
+                        ShowSeatDto::getRowLabel,
+                        LinkedHashMap::new,
+                        Collectors.toList()
+                ));
+
+        Screen screen = show.getScreen();
+        Theater theater = screen.getTheater();
+        Movie movie = show.getMovie();
+
+        return ShowSeatMapDto.builder()
+                .showId(show.getShowId())
+                .movieId(movie.getMovieId())
+                .movieName(movie.getMovieName())
+                .durationMinutes(movie.getDurationMinutes())
+                .theaterId(theater.getTheaterId())
+                .theaterName(theater.getTheaterName())
+                .theaterAddress(theater.getAddress())
+                .city(theater.getCity())
+                .screenId(screen.getScreenId())
+                .screenName(screen.getName())
+                .showDate(show.getShowDate())
+                .showTime(show.getShowTime())
+                .rows(rows)
+                .build();
+    }
+
+    private Map<SeatType, BigDecimal> validateAndBuildPriceMap(List<TheaterSeat> theaterSeats, AddShowRequest request) {
+        Set<SeatType> presentTypes = theaterSeats.stream().map(TheaterSeat::getSeatType).collect(Collectors.toSet());
+        Map<SeatType, BigDecimal> prices = new EnumMap<>(SeatType.class);
+
+        if (presentTypes.contains(SeatType.CLASSIC)) {
+            if (request.getPriceClassic() == null) {
+                throw new BusinessRuleException("Price for CLASSIC seats is required for this screen");
             }
+            prices.put(SeatType.CLASSIC, request.getPriceClassic());
         }
-        if(!flag){
-            throw new Exception("Shows are not available " + theaterName);
+        if (presentTypes.contains(SeatType.PREMIUM)) {
+            if (request.getPricePremium() == null) {
+                throw new BusinessRuleException("Price for PREMIUM seats is required for this screen");
+            }
+            prices.put(SeatType.PREMIUM, request.getPricePremium());
         }
-        return ansList;
+        if (presentTypes.contains(SeatType.RECLINER)) {
+            if (request.getPriceRecliner() == null) {
+                throw new BusinessRuleException("Price for RECLINER seats is required for this screen");
+            }
+            prices.put(SeatType.RECLINER, request.getPriceRecliner());
+        }
+        return prices;
+    }
+
+    private void verifyScreenOwnership(Screen screen) {
+        Integer currentUserId = SecurityUtils.getCurrentUserId();
+        Integer ownerId = screen.getTheater().getOwner() != null ? screen.getTheater().getOwner().getUserId() : null;
+        if (!currentUserId.equals(ownerId)) {
+            throw new UnauthorizedActionException("You do not own this theater screen");
+        }
+    }
+
+    private ShowByTheaterDto toShowByTheaterDto(Show show, List<ShowSeat> seats, Instant now) {
+        long available = seats.stream().filter(s -> s.isEffectivelyAvailable(now)).count();
+        BigDecimal minPrice = seats.stream().map(ShowSeat::getPrice).min(Comparator.naturalOrder()).orElse(BigDecimal.ZERO);
+        Movie movie = show.getMovie();
+        Screen screen = show.getScreen();
+        Theater theater = screen.getTheater();
+
+        return ShowByTheaterDto.builder()
+                .showId(show.getShowId())
+                .movieId(movie.getMovieId())
+                .movieName(movie.getMovieName())
+                .posterUrl(movie.getPosterUrl())
+                .durationMinutes(movie.getDurationMinutes())
+                .screenId(screen.getScreenId())
+                .screenName(screen.getName())
+                .theaterId(theater.getTheaterId())
+                .theaterName(theater.getTheaterName())
+                .city(theater.getCity())
+                .showDate(show.getShowDate())
+                .showTime(show.getShowTime())
+                .endTime(show.getEndAt().toLocalTime())
+                .status(show.getStatus())
+                .availableSeats(available)
+                .totalSeats(seats.size())
+                .minPrice(minPrice)
+                .build();
     }
 }
